@@ -1,6 +1,6 @@
 use std::{
     env::current_dir,
-    fs::{copy, remove_dir_all, rename},
+    fs::{copy, remove_dir, rename},
     path::{Path, PathBuf},
 };
 
@@ -16,90 +16,176 @@ struct Args {
     /// Target directory to flatten (defaults to current directory)
     target: Option<String>,
 
-    /// Delete original files after flattening
+    /// Move files instead of copying them, and remove empty subdirectories afterward
     #[arg(short, long)]
     delete: bool,
 
     /// Rename files if a file with the same name already exists
     #[arg(short, long)]
     rename: bool,
+
+    /// Preview what would happen without actually moving or copying any files
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+
+    /// Print each file operation as it is performed
+    #[arg(short, long)]
+    verbose: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let target_dir = match args.target {
-        Some(dir) => PathBuf::from(dir),
-        None => current_dir().context("Failed to get current directory")?,
-    };
-    let mut folders = Vec::new();
-    for entry in WalkDir::new(&target_dir)
+    let target_dir = resolve_target(&args)?;
+    flatten(&args, &target_dir)
+}
+
+fn resolve_target(args: &Args) -> Result<PathBuf> {
+    args.target
+        .as_deref()
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(|| current_dir().context("Failed to get current directory"))
+}
+
+/// Resolves the destination path for `src` inside `target_dir`.
+///
+/// Returns `Ok(Some(dest))` if the file should be processed, or `Ok(None)` if
+/// the file should be skipped (collision with no rename flag).
+fn resolve_dest_path(target_dir: &Path, src: &Path, do_rename: bool) -> Result<Option<PathBuf>> {
+    let file_name = src
+        .file_name()
+        .with_context(|| format!("Failed to get file name for '{}'", src.display()))?;
+
+    let mut dest = target_dir.join(file_name);
+
+    if dest.exists() {
+        if do_rename {
+            let stem = dest
+                .file_stem()
+                .with_context(|| format!("Failed to get file stem for '{}'", dest.display()))?
+                .to_string_lossy()
+                .into_owned();
+            let ext = dest
+                .extension()
+                .map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
+
+            let mut counter = 1;
+            while dest.exists() {
+                dest = target_dir.join(format!("{}_{}{}", stem, counter, ext));
+                counter += 1;
+            }
+
+            eprintln!(
+                "Renaming '{}' to '{}' to avoid collision.",
+                src.display().yellow(),
+                dest.display().blue()
+            );
+        } else {
+            eprintln!(
+                "{} File '{}' already exists in target directory. Skipping.",
+                " Warning:".black().on_yellow(),
+                dest.display().blue()
+            );
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(dest))
+}
+
+fn flatten(args: &Args, target_dir: &Path) -> Result<()> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+
+    for entry in WalkDir::new(target_dir)
         .into_iter()
-        .filter_entry(|e| !is_root_file(e, &target_dir))
+        .filter_entry(|e| !is_already_at_root(e, target_dir))
     {
         let entry = entry?;
         let path = entry.path();
+
         if path.is_file() {
-            let file_name = path.file_name().unwrap();
-            let mut new_path = target_dir.join(file_name);
-            if new_path.exists() {
-                if args.rename {
-                    let mut counter = 1;
-                    while new_path.exists() {
-                        let new_file_name = format!(
-                            "{}_{}{}",
-                            new_path.file_stem().unwrap().to_string_lossy(),
-                            counter,
-                            new_path.extension().map_or("".to_string(), |ext| format!(
-                                ".{}",
-                                ext.to_string_lossy()
-                            ))
-                        );
-                        new_path = target_dir.join(new_file_name);
-                        counter += 1;
-                    }
-                    eprintln!(
-                        "Renaming '{}' to '{}' to avoid collision.",
-                        path.display().yellow(),
-                        new_path.display().blue()
-                    );
-                } else {
-                    eprintln!(
-                        "{} File '{}' already exists in target directory. Skipping.",
-                        " Warning:".black().on_yellow(),
-                        new_path.display().blue()
-                    );
-                    continue;
-                }
-            }
-            if args.delete {
-                rename(path, &new_path).with_context(|| {
+            let dest = match resolve_dest_path(target_dir, path, args.rename)? {
+                Some(p) => p,
+                None => continue,
+            };
+
+            if args.dry_run {
+                let op = if args.delete { "Move" } else { "Copy" };
+                eprintln!(
+                    "{} {} '{}' → '{}'",
+                    "[dry-run]".cyan(),
+                    op,
+                    path.display().yellow(),
+                    dest.display().blue()
+                );
+            } else if args.delete {
+                rename(path, &dest).with_context(|| {
                     format!(
                         "Failed to move file from '{}' to '{}'",
                         path.display(),
-                        new_path.display()
+                        dest.display()
                     )
                 })?;
+                if args.verbose {
+                    eprintln!(
+                        "Moved '{}' → '{}'",
+                        path.display().yellow(),
+                        dest.display().blue()
+                    );
+                }
             } else {
-                copy(path, &new_path).with_context(|| {
+                copy(path, &dest).with_context(|| {
                     format!(
                         "Failed to copy file from '{}' to '{}'",
                         path.display(),
-                        new_path.display()
+                        dest.display()
                     )
                 })?;
+                if args.verbose {
+                    eprintln!(
+                        "Copied '{}' → '{}'",
+                        path.display().yellow(),
+                        dest.display().blue()
+                    );
+                }
             }
         } else if args.delete && path != target_dir {
             folders.push(path.to_owned());
         }
     }
-    if args.delete {
-        for folder in folders {
-            remove_dir_all(folder)?;
+
+    // Sort by depth (deepest first) so children are removed before parents
+    folders.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+
+    if args.delete && args.dry_run {
+        for folder in &folders {
+            eprintln!(
+                "{} Remove directory '{}'",
+                "[dry-run]".cyan(),
+                folder.display().yellow()
+            );
+        }
+    } else if args.delete {
+        for folder in &folders {
+            // remove_dir (not remove_dir_all) prevents accidental data loss on non-empty dirs
+            if let Err(e) = remove_dir(folder) {
+                eprintln!(
+                    "{} Could not remove '{}': {}",
+                    " Warning:".black().on_yellow(),
+                    folder.display().blue(),
+                    e
+                );
+            } else if args.verbose {
+                eprintln!("Removed directory '{}'", folder.display().yellow());
+            }
         }
     }
+
     Ok(())
 }
 
-fn is_root_file(entry: &DirEntry, root_dir: &Path) -> bool {
+/// Returns `true` if `entry` is a file that already lives directly inside `root_dir`.
+/// Used to skip files that are already flat and don't need to be moved.
+fn is_already_at_root(entry: &DirEntry, root_dir: &Path) -> bool {
     entry.file_type().is_file() && entry.path().parent() == Some(root_dir)
 }
