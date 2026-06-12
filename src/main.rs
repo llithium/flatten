@@ -1,6 +1,7 @@
 use std::{
     env::current_dir,
-    fs::{copy, remove_dir, rename},
+    fs::{self, copy, remove_dir, rename},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -17,8 +18,8 @@ struct Args {
     target: Option<String>,
 
     /// Move files instead of copying them, and remove empty subdirectories afterward
-    #[arg(short, long)]
-    delete: bool,
+    #[arg(short = 'm', long = "move", visible_alias = "delete", short_alias = 'd')]
+    move_files: bool,
 
     /// Rename files if a file with the same name already exists
     #[arg(short, long)]
@@ -93,8 +94,25 @@ fn resolve_dest_path(target_dir: &Path, src: &Path, do_rename: bool) -> Result<O
     Ok(Some(dest))
 }
 
+fn move_file(src: &Path, dest: &Path) -> io::Result<()> {
+    match rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            copy(src, dest)?;
+            fs::remove_file(src)?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn flatten(args: &Args, target_dir: &Path) -> Result<()> {
     let mut folders: Vec<PathBuf> = Vec::new();
+    // Files left in place (collisions without --rename) keep their ancestor
+    // directories non-empty; tracked so dry-run can predict removals accurately.
+    let mut skipped_files: Vec<PathBuf> = Vec::new();
+    let mut processed = 0u32;
+    let mut skipped = 0u32;
 
     for entry in WalkDir::new(target_dir)
         .into_iter()
@@ -106,11 +124,15 @@ fn flatten(args: &Args, target_dir: &Path) -> Result<()> {
         if path.is_file() {
             let dest = match resolve_dest_path(target_dir, path, args.rename)? {
                 Some(p) => p,
-                None => continue,
+                None => {
+                    skipped += 1;
+                    skipped_files.push(path.to_owned());
+                    continue;
+                }
             };
 
             if args.dry_run {
-                let op = if args.delete { "Move" } else { "Copy" };
+                let op = if args.move_files { "Move" } else { "Copy" };
                 eprintln!(
                     "{} {} '{}' → '{}'",
                     "[dry-run]".cyan(),
@@ -118,8 +140,8 @@ fn flatten(args: &Args, target_dir: &Path) -> Result<()> {
                     path.display().yellow(),
                     dest.display().blue()
                 );
-            } else if args.delete {
-                rename(path, &dest).with_context(|| {
+            } else if args.move_files {
+                move_file(path, &dest).with_context(|| {
                     format!(
                         "Failed to move file from '{}' to '{}'",
                         path.display(),
@@ -149,7 +171,8 @@ fn flatten(args: &Args, target_dir: &Path) -> Result<()> {
                     );
                 }
             }
-        } else if args.delete && path != target_dir {
+            processed += 1;
+        } else if args.move_files && path != target_dir {
             folders.push(path.to_owned());
         }
     }
@@ -157,15 +180,24 @@ fn flatten(args: &Args, target_dir: &Path) -> Result<()> {
     // Sort by depth (deepest first) so children are removed before parents
     folders.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
 
-    if args.delete && args.dry_run {
+    if args.move_files && args.dry_run {
         for folder in &folders {
-            eprintln!(
-                "{} Remove directory '{}'",
-                "[dry-run]".cyan(),
-                folder.display().yellow()
-            );
+            // A folder with a skipped file anywhere beneath it won't be empty.
+            if skipped_files.iter().any(|f| f.starts_with(folder)) {
+                eprintln!(
+                    "{} Keep directory '{}' (not empty)",
+                    "[dry-run]".cyan(),
+                    folder.display().yellow()
+                );
+            } else {
+                eprintln!(
+                    "{} Remove directory '{}'",
+                    "[dry-run]".cyan(),
+                    folder.display().yellow()
+                );
+            }
         }
-    } else if args.delete {
+    } else if args.move_files {
         for folder in &folders {
             // remove_dir (not remove_dir_all) prevents accidental data loss on non-empty dirs
             if let Err(e) = remove_dir(folder) {
@@ -180,6 +212,9 @@ fn flatten(args: &Args, target_dir: &Path) -> Result<()> {
             }
         }
     }
+
+    let op = if args.move_files { "moved" } else { "copied" };
+    eprintln!("\nDone: {} {}, {} skipped.", processed, op, skipped);
 
     Ok(())
 }
